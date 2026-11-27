@@ -114,10 +114,19 @@ public class PlayerController : NetworkBehaviour
         {
             motor?.SetInput(motor.InputDirection, true);
         }
-        if (InputControls.Gameplay.Fire.triggered)
+        if (InputControls.Gameplay.Fire.triggered && combat != null)
         {
-            motor?.QueueAction(HybridInputAction.Attack);
-            combat?.RequestAttack();
+            if (IsSpawned)
+            {
+                // Network sessions route attacks through the fixed input
+                // command; the server starts/rejects the attack tick.
+                motor?.QueueAttackIntent(combat.GetAttackDirection());
+            }
+            else
+            {
+                // Local single-player keeps the direct authoritative path.
+                combat.RequestAttack();
+            }
         }
         if (InputControls.Gameplay.ESC.triggered)
             UIManager.Instance?.HandleEscape();

@@ -8,6 +8,10 @@ public class Equipment : NetworkBehaviour
     public EquipmentData data = new EquipmentData();
     public event System.Action OnEquipmentChanged;
 
+    // The equipped weapon ID lets observers choose the same animation controller.
+    private readonly NetworkVariable<int> visualWeaponId = new NetworkVariable<int>(
+        0, NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
+
     private const string SAVE_FILE = "player_equipment.sav";
     private const float MIN_REQUEST_INTERVAL = 0.05f;
     private double nextRequestTime;
@@ -48,6 +52,9 @@ public override void OnNetworkSpawn()
 
         if (IsOwner)
             LoadAndApplySave();
+
+        if (IsServer)
+            visualWeaponId.Value = data.WeaponItemId;
     }
 
     public override void OnNetworkDespawn()
@@ -65,6 +72,7 @@ public override void OnNetworkSpawn()
 
     private void OnServerDataChanged()
     {
+        visualWeaponId.Value = data.WeaponItemId;
         OnEquipmentChanged?.Invoke();
         SyncToOwnerClientRpc(Serialize(), CreateOwnerRpcParams());
 
@@ -192,6 +200,9 @@ public override void OnNetworkSpawn()
     // ================================================================
 
     public ItemData GetWeapon()     => itemDatabase.GetItem(data.WeaponItemId);
+    public WeaponData GetVisualWeapon() => IsSpawned && !IsServer
+        ? itemDatabase.GetItem(visualWeaponId.Value) as WeaponData
+        : GetWeapon() as WeaponData;
     public ItemData GetEquip(int i) => itemDatabase.GetItem(data.GetEquipItemId(i));
     public bool IsEquipped(int itemId) => data.IsEquipped(itemId);
 

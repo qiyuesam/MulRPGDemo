@@ -26,6 +26,12 @@ public struct HybridInputCommand : INetworkSerializable, IEquatable<HybridInputC
     public Vector3 MoveDirection;
     public bool Jump;
     public byte ActionFlags;
+    /// <summary>
+    /// Camera-relative attack yaw sampled on the owning client. The server
+    /// consumes it only as an attack intent; damage and timing stay
+    /// authoritative.
+    /// </summary>
+    public float AttackYaw;
     public bool MovementLocked;
     public Vector3 RootMotionDelta;
     public float RootMotionYaw;
@@ -46,6 +52,7 @@ public struct HybridInputCommand : INetworkSerializable, IEquatable<HybridInputC
         serializer.SerializeValue(ref MoveDirection);
         serializer.SerializeValue(ref Jump);
         serializer.SerializeValue(ref ActionFlags);
+        serializer.SerializeValue(ref AttackYaw);
         serializer.SerializeValue(ref MovementLocked);
         serializer.SerializeValue(ref RootMotionDelta);
         serializer.SerializeValue(ref RootMotionYaw);
@@ -60,6 +67,7 @@ public struct HybridInputCommand : INetworkSerializable, IEquatable<HybridInputC
             && MoveDirection == other.MoveDirection
             && Jump == other.Jump
             && ActionFlags == other.ActionFlags
+            && Mathf.Approximately(AttackYaw, other.AttackYaw)
             && MovementLocked == other.MovementLocked
             && RootMotionDelta == other.RootMotionDelta
             && Mathf.Approximately(RootMotionYaw, other.RootMotionYaw)
@@ -81,6 +89,7 @@ public struct HybridInputCommand : INetworkSerializable, IEquatable<HybridInputC
             hash = hash * 31 + MoveDirection.GetHashCode();
             hash = hash * 31 + Jump.GetHashCode();
             hash = hash * 31 + ActionFlags.GetHashCode();
+            hash = hash * 31 + AttackYaw.GetHashCode();
             hash = hash * 31 + MovementLocked.GetHashCode();
             hash = hash * 31 + RootMotionDelta.GetHashCode();
             hash = hash * 31 + RootMotionYaw.GetHashCode();

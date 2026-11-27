@@ -47,6 +47,15 @@ public sealed class NetworkSessionController : IDisposable
         return networkManager.StartHost();
     }
 
+    public bool StartServer()
+    {
+        if (!ConfigureTransport("127.0.0.1", true))
+            return false;
+
+        LogNetworkConfig("Server");
+        return networkManager.StartServer();
+    }
+
     public bool StartClient(string address)
     {
         string endpoint = string.IsNullOrWhiteSpace(address) ? "127.0.0.1" : address.Trim();

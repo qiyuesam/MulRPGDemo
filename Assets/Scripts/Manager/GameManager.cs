@@ -1,3 +1,4 @@
+using System;
 using Unity.Netcode;
 using UnityEngine;
 
@@ -19,10 +20,45 @@ public class GameManager : MonoBehaviour
 
     public GameMode CurrentMode => gameFlow != null ? gameFlow.CurrentMode : GameMode.None;
     public GameObject CurrentPlayer => playerSpawner?.CurrentPlayer;
+    internal static bool TraceAttackInputs { get; private set; }
 
     private void Start()
     {
-        EnsureInitialized();
+        string[] args = Environment.GetCommandLineArgs();
+        if (DedicatedServerOptions.ShouldStart(args))
+            StartDedicatedServer(args);
+        else
+            EnsureInitialized();
+    }
+
+    private void StartDedicatedServer(string[] args)
+    {
+        try
+        {
+            DedicatedServerOptions options = DedicatedServerOptions.Parse(args, networkPort);
+            if (playerPrefab == null || playerPrefab.GetComponent<NetworkObject>() == null)
+                throw new InvalidOperationException("The player prefab needs a NetworkObject.");
+            if (options.TestWeaponId != 0 &&
+                (playerPrefab.GetComponent<Equipment>() == null ||
+                 !(playerPrefab.GetComponent<Inventory>()?.Database?.GetItem(options.TestWeaponId) is WeaponData)))
+                throw new ArgumentException($"Item {options.TestWeaponId} must be a registered weapon on the player prefab.");
+
+            serverListenAddress = options.ListenAddress;
+            networkPort = options.Port;
+            TraceAttackInputs = options.TraceAttacks;
+            Application.runInBackground = true;
+            Application.targetFrameRate = NetworkTickClock.TickRate;
+            if (!EnsureInitialized() || !gameFlow.StartDedicatedServer(options.TestWeaponId))
+                throw new InvalidOperationException($"Unable to listen on {serverListenAddress}:{networkPort}.");
+
+            Debug.Log($"[DedicatedServer] Listening on {serverListenAddress}:{networkPort} " +
+                $"tickRate={NetworkTickClock.TickRate} testWeaponId={options.TestWeaponId} traceAttacks={options.TraceAttacks}");
+        }
+        catch (Exception exception)
+        {
+            Debug.LogError($"[DedicatedServer] {exception.Message}");
+            Application.Quit(2);
+        }
     }
 
     private void OnDestroy()

@@ -6,7 +6,8 @@ public enum GameMode
     None,
     Local,
     Host,
-    Client
+    Client,
+    Server
 }
 
 public sealed class GameFlowController : IDisposable
@@ -75,13 +76,29 @@ public sealed class GameFlowController : IDisposable
         EnterLocalMode(true);
     }
 
+    public bool StartDedicatedServer(int testWeaponId)
+    {
+        if (CurrentMode != GameMode.None)
+            return false;
+
+        playerSpawner.PrepareDedicatedServer(testWeaponId);
+        CurrentMode = GameMode.Server;
+        if (networkSession.StartServer())
+            return true;
+
+        CurrentMode = GameMode.None;
+        return false;
+    }
+
     public void ShutdownNetwork()
     {
         if (!IsNetworkMode(CurrentMode))
             return;
 
+        bool dedicated = CurrentMode == GameMode.Server;
         StopNetworkSession();
-        EnterLocalMode(false);
+        if (!dedicated)
+            EnterLocalMode(false);
     }
 
     public void Dispose()
@@ -116,7 +133,7 @@ public sealed class GameFlowController : IDisposable
 
     private void OnClientDisconnected(ulong clientId)
     {
-        if (suppressDisconnectFallback || !IsNetworkMode(CurrentMode))
+        if (suppressDisconnectFallback || !IsNetworkMode(CurrentMode) || CurrentMode == GameMode.Server)
             return;
 
         if (clientId == networkSession.LocalClientId)
@@ -136,6 +153,6 @@ public sealed class GameFlowController : IDisposable
 
     private static bool IsNetworkMode(GameMode mode)
     {
-        return mode == GameMode.Host || mode == GameMode.Client;
+        return mode == GameMode.Host || mode == GameMode.Client || mode == GameMode.Server;
     }
 }

@@ -12,10 +12,11 @@ public class CombatSystem : NetworkBehaviour
     private Animator animator;
     private PlayerMotor motor;
 
-    public float AttackCooldown { get; private set; }
-    public bool IsOnCooldown => AttackCooldown > 0f;
+    public float AttackCooldown => attackCooldownTicks / (float)NetworkTickClock.TickRate;
+    public bool IsOnCooldown => attackCooldownTicks > 0;
     public bool IsAttacking => ComboIndex > 0;
     public bool IsAttackMovementLocked => IsAttacking;
+    public uint ActiveAttackStartTick => activeAttackStartTick;
 
     [Header("攻击设置")]
     [SerializeField] private float attackCooldownTime = 0.5f;
@@ -41,14 +42,20 @@ public class CombatSystem : NetworkBehaviour
     private float comboWindowEnd = 0.9f;
     private AttackStep[] attackSteps;
     private AttackStep activeStep;
-    private float activeAttackDuration;
-    private float activeAttackElapsed;
+    private uint activeAttackStartTick;
+    private int activeAttackDurationTicks;
+    private uint activeAttackHitTick;
+    private uint activeAttackEndTick;
+    private uint activeAttackComboStartTick;
+    private uint activeAttackComboEndTick;
     private bool activeAttackHit;
     private Vector3 activeAttackDirection;
     private Vector3 bufferedDirection;
-    private float bufferedRequestTime = -1f;
-    private RuntimeAnimatorController baseAnimatorController;
-    private AnimatorOverrideController appliedOverride;
+    private uint bufferedRequestTick;
+    private int inputBufferTicks = 12;
+    private int attackCooldownTicks;
+    private uint lastCombatTick;
+    private bool hasCombatTick;
     private WeaponData configuredWeapon;
     // ClientRpc delivery is reliable, but an explicit sequence guard keeps a
     // delayed/duplicated presentation message from applying an old lunge
@@ -59,7 +66,20 @@ public class CombatSystem : NetworkBehaviour
     public int AttackSequence => IsSpawned ? networkAttackSequence.Value : activeSequence;
     public float AttackPlaybackSpeed => IsSpawned ? networkAttackPlaybackSpeed.Value : localAttackPlaybackSpeed;
     public int ComboMax => comboMax;
-    public float ComboProgress => activeStep == null ? 0f : activeAttackElapsed / Mathf.Max(0.01f, activeAttackDuration);
+    public float ComboProgress
+    {
+        get
+        {
+            if (activeStep == null || activeAttackDurationTicks <= 0)
+                return 0f;
+            uint now = NetworkTickClock.Instance != null
+                ? NetworkTickClock.Instance.CurrentTick
+                : activeAttackStartTick;
+            if (now <= activeAttackStartTick)
+                return 0f;
+            return Mathf.Clamp01((now - activeAttackStartTick) / (float)activeAttackDurationTicks);
+        }
+    }
     public Action<CombatResult> OnCombatResolved;
 
     private void Awake()
@@ -69,8 +89,7 @@ public class CombatSystem : NetworkBehaviour
         equipment = GetComponent<Equipment>();
         motor = GetComponent<PlayerMotor>();
         animator = GetComponentInChildren<Animator>();
-        if (animator != null)
-            baseAnimatorController = animator.runtimeAnimatorController;
+        inputBufferTicks = Mathf.Max(1, Mathf.RoundToInt(inputBufferDuration * NetworkTickClock.TickRate));
         RefreshWeaponConfig();
     }
 
@@ -108,17 +127,23 @@ public class CombatSystem : NetworkBehaviour
     /// </summary>
     public void ResetForLocalMode()
     {
-        AttackCooldown = 0f;
+        attackCooldownTicks = 0;
         bufferedDirection = Vector3.zero;
-        bufferedRequestTime = -1f;
+        bufferedRequestTick = 0u;
         activeStep = null;
-        activeAttackDuration = 0f;
-        activeAttackElapsed = 0f;
+        activeAttackStartTick = 0u;
+        activeAttackDurationTicks = 0;
+        activeAttackHitTick = 0u;
+        activeAttackEndTick = 0u;
+        activeAttackComboStartTick = 0u;
+        activeAttackComboEndTick = 0u;
         activeAttackHit = false;
         localComboIndex = 0;
         localAttackPlaybackSpeed = 1f;
         activeSequence = 0;
         lastOwnerLungeSequence = 0;
+        lastCombatTick = 0u;
+        hasCombatTick = false;
         motor?.ClearScriptedMotion();
         if (animator != null)
         {
@@ -138,49 +163,69 @@ public class CombatSystem : NetworkBehaviour
 
     private void FixedUpdate()
     {
-        if (AttackCooldown > 0f)
-            AttackCooldown = Mathf.Max(0f, AttackCooldown - Time.fixedDeltaTime);
+        NetworkTickClock clock = NetworkTickClock.Instance;
+        if (clock != null && !clock.AdvancedThisFixedUpdate)
+            return;
+
+        uint tick = clock != null ? clock.CurrentTick : 0u;
+        if (!hasCombatTick)
+        {
+            lastCombatTick = tick;
+            hasCombatTick = true;
+        }
+        else if (tick > lastCombatTick)
+        {
+            int delta = (int)Mathf.Min(tick - lastCombatTick, 1000u);
+            attackCooldownTicks = Mathf.Max(0, attackCooldownTicks - delta);
+            lastCombatTick = tick;
+        }
+
         if (!IsSpawned || IsServer)
-            UpdateAttackTimeline(Time.fixedDeltaTime);
+            UpdateAttackTimeline(tick);
     }
 
+    /// <summary>
+    /// Local single-player entry point. Networked clients must go through
+    /// PlayerMotor.QueueAttackIntent so the intent travels in the fixed input
+    /// command stream.
+    /// </summary>
     public void RequestAttack()
     {
+        if (IsSpawned && !IsServer)
+            return;
         if (stats != null && stats.IsDead)
             return;
-        Vector3 direction = GetCameraForward();
-        if (!IsSpawned || IsServer)
-            HandleAttackRequest(direction);
-        else
-            RequestAttackServerRpc(direction);
+        HandleAttackRequest(GetAttackDirection(), CurrentTick());
     }
 
-    [ServerRpc(RequireOwnership = true)]
-    private void RequestAttackServerRpc(Vector3 direction)
+    /// <summary>Called by PlayerMotor when an Attack action bit arrives.</summary>
+    public bool HandleAttackCommand(uint inputTick, Vector3 direction)
     {
-        if (!IsFinite(direction))
-            return;
-        direction.y = 0f;
-        if (direction.sqrMagnitude < 0.01f)
-            direction = transform.forward;
-        HandleAttackRequest(direction.normalized);
+        if (IsSpawned && !IsServer)
+            return false;
+        return HandleAttackRequest(direction, inputTick);
     }
 
-    private void HandleAttackRequest(Vector3 direction)
+    private bool HandleAttackRequest(Vector3 direction, uint requestTick)
     {
         RefreshWeaponConfig();
         if (stats == null || stats.IsDead)
-            return;
-        if (TryStartAttack(direction))
-            return;
+            return false;
+        direction = SanitizeDirection(direction);
+        if (TryStartAttack(direction, CurrentTick()))
+        {
+            bufferedRequestTick = 0u;
+            return true;
+        }
         if (ComboIndex < comboMax || activeStep == null)
         {
             bufferedDirection = direction;
-            bufferedRequestTime = Time.time;
+            bufferedRequestTick = requestTick == 0u ? CurrentTick() : requestTick;
         }
+        return false;
     }
 
-    private bool TryStartAttack(Vector3 direction)
+    private bool TryStartAttack(Vector3 direction, uint startTick)
     {
         if (IsOnCooldown)
             return false;
@@ -190,17 +235,36 @@ public class CombatSystem : NetworkBehaviour
         AttackStep step = GetStep(nextIndex);
         if (step == null)
             return false;
-        StartAttack(nextIndex, step, direction);
+        StartAttack(nextIndex, step, direction, startTick);
         return true;
     }
 
-    private void StartAttack(int index, AttackStep step, Vector3 direction)
+    private void StartAttack(int index, AttackStep step, Vector3 direction, uint startTick)
     {
         motor?.NotifyAttackStarted();
         activeStep = step;
         float attackSpeed = stats != null ? Mathf.Max(0.1f, stats.AttackSpeed) : 1f;
-        activeAttackDuration = Mathf.Max(0.05f, step.duration / attackSpeed);
-        activeAttackElapsed = 0f;
+        activeAttackStartTick = startTick == 0u ? CurrentTick() : startTick;
+        activeAttackDurationTicks = Mathf.Max(
+            1,
+            Mathf.RoundToInt(step.duration / attackSpeed * NetworkTickClock.TickRate));
+        activeAttackHitTick = activeAttackStartTick + (uint)Mathf.Clamp(
+            Mathf.RoundToInt(step.hitTime * activeAttackDurationTicks),
+            0,
+            activeAttackDurationTicks);
+        activeAttackEndTick = activeAttackStartTick + (uint)Mathf.Max(
+            1,
+            Mathf.RoundToInt(step.attackEndTime * activeAttackDurationTicks));
+        float comboStart = step.useCustomComboWindow ? step.comboWindowStart : comboWindowStart;
+        float comboEnd = step.useCustomComboWindow ? step.comboWindowEnd : comboWindowEnd;
+        activeAttackComboStartTick = activeAttackStartTick + (uint)Mathf.Clamp(
+            Mathf.RoundToInt(comboStart * activeAttackDurationTicks),
+            0,
+            activeAttackDurationTicks);
+        activeAttackComboEndTick = activeAttackStartTick + (uint)Mathf.Clamp(
+            Mathf.RoundToInt(comboEnd * activeAttackDurationTicks),
+            0,
+            activeAttackDurationTicks);
         activeAttackHit = false;
         activeAttackDirection = direction.sqrMagnitude > 0.01f ? direction.normalized : transform.forward;
         activeSequence++;
@@ -228,7 +292,9 @@ public class CombatSystem : NetworkBehaviour
                 lungeDistance,
                 lungeDuration);
         float cooldown = step.cooldown > 0f ? step.cooldown : attackCooldownTime;
-        AttackCooldown = Mathf.Max(0f, cooldown / attackSpeed);
+        attackCooldownTicks = Mathf.Max(
+            0,
+            Mathf.RoundToInt(cooldown / attackSpeed * NetworkTickClock.TickRate));
     }
 
     [ClientRpc]
@@ -250,39 +316,40 @@ public class CombatSystem : NetworkBehaviour
         QueueAttackLunge(direction, lungeDistance, lungeDuration);
     }
 
-    private void UpdateAttackTimeline(float deltaTime)
+    private void UpdateAttackTimeline(uint tick)
     {
         if (stats != null && stats.IsDead)
         {
             ResetCombo();
-            bufferedRequestTime = -1f;
+            bufferedRequestTick = 0u;
             return;
         }
         if (activeStep != null)
         {
-            activeAttackElapsed += deltaTime;
-            if (!activeAttackHit && activeAttackElapsed >= activeStep.hitTime * activeAttackDuration)
+            if (!activeAttackHit && tick >= activeAttackHitTick)
                 ResolveActiveAttackHit();
+            if (activeStep != null && tick >= activeAttackEndTick)
+                ResetCombo();
         }
-        if (bufferedRequestTime >= 0f)
+        if (bufferedRequestTick != 0u)
         {
-            if (Time.time - bufferedRequestTime > inputBufferDuration)
-                bufferedRequestTime = -1f;
-            else if (TryStartAttack(bufferedDirection))
-                bufferedRequestTime = -1f;
+            if (tick > bufferedRequestTick + (uint)inputBufferTicks)
+            {
+                bufferedRequestTick = 0u;
+            }
+            else if (TryStartAttack(bufferedDirection, tick))
+            {
+                bufferedRequestTick = 0u;
+            }
         }
-        if (activeStep != null && activeAttackElapsed >= activeAttackDuration * activeStep.attackEndTime)
-            ResetCombo();
     }
 
     private bool IsComboWindowOpen()
     {
         if (activeStep == null)
             return false;
-        float normalized = activeAttackElapsed / Mathf.Max(0.01f, activeAttackDuration);
-        float start = activeStep.useCustomComboWindow ? activeStep.comboWindowStart : comboWindowStart;
-        float end = activeStep.useCustomComboWindow ? activeStep.comboWindowEnd : comboWindowEnd;
-        return normalized >= start && normalized < end;
+        uint now = CurrentTick();
+        return now >= activeAttackComboStartTick && now < activeAttackComboEndTick;
     }
 
     private void ResolveActiveAttackHit()
@@ -294,33 +361,25 @@ public class CombatSystem : NetworkBehaviour
             PerformAttackDamage(activeAttackDirection, activeStep);
     }
 
+    /// <summary>
+    /// Retained for existing Animation Event relays, but hit timing is now
+    /// resolved exclusively by the authoritative attack tick. Animation events
+    /// must not drive damage or send RPCs.
+    /// </summary>
     public void OnAttackAnimationHit()
     {
-        if (IsSpawned && !IsServer)
-        {
-            if (IsOwner && ComboIndex > 0)
-                AttackAnimationHitServerRpc(networkAttackSequence.Value);
-            return;
-        }
-        if (activeStep == null || activeAttackHit)
-            return;
-        ResolveActiveAttackHit();
-    }
-
-    [ServerRpc(RequireOwnership = true)]
-    private void AttackAnimationHitServerRpc(int sequence)
-    {
-        float earliestHit = activeStep == null ? float.MaxValue : activeStep.hitTime * activeAttackDuration - 0.05f;
-        if (activeStep != null && !activeAttackHit && sequence == networkAttackSequence.Value && activeAttackElapsed >= earliestHit)
-            ResolveActiveAttackHit();
     }
 
     private void ResetCombo()
     {
         motor?.ClearScriptedMotion();
         activeStep = null;
-        activeAttackDuration = 0f;
-        activeAttackElapsed = 0f;
+        activeAttackStartTick = 0u;
+        activeAttackDurationTicks = 0;
+        activeAttackHitTick = 0u;
+        activeAttackEndTick = 0u;
+        activeAttackComboStartTick = 0u;
+        activeAttackComboEndTick = 0u;
         activeAttackHit = false;
         if (IsSpawned && IsServer)
         {
@@ -346,7 +405,7 @@ public class CombatSystem : NetworkBehaviour
             motor?.ClearScriptedMotion();
             return;
         }
-        bufferedRequestTime = -1f;
+        bufferedRequestTick = 0u;
         ResetCombo();
     }
 
@@ -356,7 +415,6 @@ public class CombatSystem : NetworkBehaviour
         comboWindowStart = 0.7f;
         comboWindowEnd = 0.9f;
         attackSteps = null;
-        AnimatorOverrideController desiredOverride = null;
         WeaponData weapon = equipment != null ? equipment.GetWeapon() as WeaponData : null;
         if (weapon != configuredWeapon && activeStep != null && (!IsSpawned || IsServer))
             InterruptAttack();
@@ -367,12 +425,6 @@ public class CombatSystem : NetworkBehaviour
             comboWindowStart = weapon.comboWindowStart;
             comboWindowEnd = weapon.comboWindowEnd;
             attackSteps = weapon.steps;
-            desiredOverride = weapon.animatorOverride;
-        }
-        if (animator != null && desiredOverride != appliedOverride)
-        {
-            animator.runtimeAnimatorController = desiredOverride != null ? desiredOverride : baseAnimatorController;
-            appliedOverride = desiredOverride;
         }
     }
 
@@ -483,7 +535,8 @@ public class CombatSystem : NetworkBehaviour
         return candidate != null && candidate != stats && !candidate.IsDead && (!candidate.IsSpawned || NetworkObject == null || candidate.NetworkObject == null || candidate.NetworkObject != NetworkObject);
     }
 
-    private Vector3 GetCameraForward()
+    /// <summary>Camera-relative attack direction sampled by the owner.</summary>
+    public Vector3 GetAttackDirection()
     {
         if (Camera.main == null)
             return transform.forward;
@@ -492,10 +545,28 @@ public class CombatSystem : NetworkBehaviour
         return forward.sqrMagnitude > 0.001f ? forward.normalized : transform.forward;
     }
 
+    private Vector3 SanitizeDirection(Vector3 direction)
+    {
+        if (!IsFinite(direction))
+            return transform.forward;
+        direction.y = 0f;
+        return direction.sqrMagnitude > 0.001f ? direction.normalized : transform.forward;
+    }
+
+    private static uint CurrentTick()
+    {
+        return NetworkTickClock.Instance != null
+            ? NetworkTickClock.Instance.CurrentTick
+            : 0u;
+    }
+
     private void FaceDirection(Vector3 direction)
     {
-        if (direction.sqrMagnitude > 0.001f)
-            transform.rotation = Quaternion.LookRotation(direction);
+        if (direction.sqrMagnitude <= 0.001f)
+            return;
+        Quaternion rotation = Quaternion.LookRotation(direction);
+        transform.rotation = rotation;
+        motor?.SetAuthoritativeYaw(rotation.eulerAngles.y);
     }
 
     private void QueueAttackLunge(Vector3 direction, float distance, float duration)

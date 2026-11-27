@@ -7,6 +7,7 @@ public sealed class PlayerSpawner : IDisposable
     private readonly GameObject playerPrefab;
     private readonly NetworkSessionController networkSession;
     private GameObject scenePlayer;
+    private int testWeaponId;
 
     public GameObject CurrentPlayer { get; private set; }
 
@@ -88,6 +89,11 @@ public sealed class PlayerSpawner : IDisposable
         if (networkObject == null || !networkObject.IsOwner)
             return;
 
+        GameObject previewPlayer = FindScenePlayer();
+        if (previewPlayer != null && previewPlayer != player &&
+            !previewPlayer.GetComponent<NetworkObject>().IsSpawned)
+            previewPlayer.SetActive(false);
+
         CurrentPlayer = player;
         Debug.Log($"已登记本地拥有的联网玩家: clientId={networkObject.OwnerClientId}");
     }
@@ -105,6 +111,14 @@ public sealed class PlayerSpawner : IDisposable
     public void ClearCurrentPlayerReference()
     {
         CurrentPlayer = null;
+    }
+
+    public void PrepareDedicatedServer(int weaponId)
+    {
+        testWeaponId = weaponId;
+        GameObject previewPlayer = FindScenePlayer();
+        if (previewPlayer != null)
+            previewPlayer.SetActive(false);
     }
 
     public void Dispose()
@@ -158,6 +172,12 @@ public sealed class PlayerSpawner : IDisposable
 
         NetworkObject networkObject = player.GetComponent<NetworkObject>();
         networkObject.SpawnWithOwnership(clientId);
+
+        if (testWeaponId != 0)
+        {
+            player.GetComponent<Equipment>().EquipFromChest(testWeaponId);
+            Debug.Log($"[DedicatedServer] Equipped client {clientId} with item {testWeaponId}.");
+        }
 
         if (clientId == networkSession.LocalClientId)
             CurrentPlayer = player;

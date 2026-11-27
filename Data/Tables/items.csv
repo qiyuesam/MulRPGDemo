@@ -12,3 +12,5 @@ itemId,itemName,itemType,maxStack,description,icon,equipSlot,attack,defense,maxH
 11,铁矿石,Material,999,含铁量不错的矿石可提炼锻造,ore_iron,,,,,,,,,,,,
 12,麻绳,Material,999,粗麻编织的绳子冒险者必备,rope_hemp,,,,,,,,,,,,
 13,长老密信,Quest,1,信封封着火漆印痕未拆,letter_elder,,,,,,,,,,,,
+14,大剑,Weapon,1,采用四段连击的双手大剑,sword_iron,,12,0,0,0,0,0.05,0.05,1.5,,,
+15,太刀,Weapon,1,采用五段连击的太刀,sword_iron,,12,0,0,0,0,0.05,0.05,1.5,,,

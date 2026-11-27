@@ -124,6 +124,8 @@ public class PlayerMotor : NetworkBehaviour
     private HybridInputCommand lastServerCommand;
     private bool hasServerInput;
     private byte pendingActionFlags;
+    private float pendingAttackYaw;
+    private bool hasPendingAttackYaw;
     private int predictedMovementLockTicks;
     private float nextValidationLogTime;
 
@@ -224,6 +226,8 @@ public class PlayerMotor : NetworkBehaviour
         serverInputQueue.Clear();
         ClearScriptedMotion();
         pendingActionFlags = HybridInputAction.None;
+        hasPendingAttackYaw = false;
+        pendingAttackYaw = 0f;
         predictedMovementLockTicks = 0;
         InputDirection = Vector3.zero;
         JumpRequest = false;
@@ -268,6 +272,8 @@ public class PlayerMotor : NetworkBehaviour
         localTick = 0;
         nextInputSendTick = 0u;
         pendingActionFlags = HybridInputAction.None;
+        hasPendingAttackYaw = false;
+        pendingAttackYaw = 0f;
         predictedMovementLockTicks = 0;
         InputDirection = Vector3.zero;
         JumpRequest = false;
@@ -313,6 +319,8 @@ public class PlayerMotor : NetworkBehaviour
         remoteTargetInitialized = false;
         remoteTargetState = default;
         pendingActionFlags = HybridInputAction.None;
+        hasPendingAttackYaw = false;
+        pendingAttackYaw = 0f;
         predictedMovementLockTicks = 0;
         InputDirection = Vector3.zero;
         JumpRequest = false;
@@ -465,9 +473,57 @@ public class PlayerMotor : NetworkBehaviour
             predictedMovementLockTicks = Mathf.Max(predictedMovementLockTicks, 1);
     }
 
+    /// <summary>
+    /// Samples a camera-relative attack intent into the next input command.
+    /// The server consumes this as a request; it never trusts the client for
+    /// damage or attack timing.
+    /// </summary>
+    public void QueueAttackIntent(Vector3 direction)
+    {
+        direction.y = 0f;
+        bool valid = HybridMotionSimulator.IsFinite(direction)
+            && direction.sqrMagnitude > 0.000001f;
+        float yaw = valid
+            ? Mathf.Atan2(direction.x, direction.z) * Mathf.Rad2Deg
+            : transform.eulerAngles.y;
+        pendingAttackYaw = Mathf.Repeat(yaw, 360f);
+        hasPendingAttackYaw = true;
+        QueueAction(HybridInputAction.Attack);
+    }
+
+    /// <summary>
+    /// Locks movement after an authoritative attack starts. This must not
+    /// enqueue another Attack action bit, otherwise the server would feed its
+    /// own attack start back into the input stream as a new request.
+    /// </summary>
     public void NotifyAttackStarted()
     {
-        QueueAction(HybridInputAction.Attack);
+        predictedMovementLockTicks = Mathf.Max(predictedMovementLockTicks, 1);
+    }
+
+    private void ProcessAttackIntent(HybridInputCommand command)
+    {
+        if (combat == null || (command.ActionFlags & HybridInputAction.Attack) == 0)
+            return;
+
+        Vector3 direction = Quaternion.Euler(0f, command.AttackYaw, 0f) * Vector3.forward;
+        bool started = combat.HandleAttackCommand(command.Tick, direction);
+        if (IsServer && GameManager.TraceAttackInputs)
+            Debug.Log($"[AttackInput] client={OwnerClientId} inputTick={command.Tick} " +
+                $"serverTick={NetworkTickClock.Instance?.CurrentTick} started={started} sequence={combat.AttackSequence}");
+    }
+
+    /// <summary>
+    /// Writes the authoritative facing into the logical state so the next
+    /// simulation step does not overwrite an attack's turn with a stale yaw.
+    /// </summary>
+    public void SetAuthoritativeYaw(float yaw)
+    {
+        yaw = Mathf.Repeat(yaw, 360f);
+        localState.Yaw = yaw;
+        if (IsServer || !IsSpawned)
+            serverState.Yaw = yaw;
+        transform.rotation = Quaternion.Euler(0f, yaw, 0f);
     }
 
     /// <summary>
@@ -560,6 +616,16 @@ public class PlayerMotor : NetworkBehaviour
             ? NetworkTickClock.Instance.CurrentTick
             : localTick + 1u;
         HybridInputCommand command = BuildInputCommand(localTick);
+        if (hostAuthoritative)
+        {
+            ProcessAttackIntent(command);
+            if (combat != null && combat.IsAttackMovementLocked)
+                command.MovementLocked = true;
+            Vector3 attackMotion = ConsumeScriptedMotionDelta();
+            if (attackMotion != Vector3.zero)
+                command.ScriptedMotionDelta += attackMotion;
+        }
+
         localState = SimulateState(localState, command, localTick);
         command.PredictedPosition = localState.Position;
         command.PredictedYaw = localState.Yaw;
@@ -632,6 +698,9 @@ public class PlayerMotor : NetworkBehaviour
                 command.MovementLocked = combat != null && combat.IsAttackMovementLocked;
             }
         }
+
+        if (isNewInput)
+            ProcessAttackIntent(command);
 
         bool clientReportedFinite = HybridMotionSimulator.IsFinite(command.PredictedPosition)
             && HybridMotionSimulator.IsFinite(command.PredictedYaw);
@@ -733,7 +802,10 @@ public class PlayerMotor : NetworkBehaviour
                 ? NetworkTickClock.Instance.CurrentTick
                 : 0u;
             if (command.Tick < serverTick)
+            {
+                TraceExpiredAttack(command, serverTick);
                 continue;
+            }
             if (command.Tick > serverTick + (uint)Mathf.Max(8, maxCommandLead))
             {
                 Debug.LogWarning($"[HybridMotion] Dropping over-lead input tick {command.Tick} from {OwnerClientId}, server tick {serverTick}");
@@ -773,6 +845,7 @@ public class PlayerMotor : NetworkBehaviour
             KeyValuePair<uint, HybridInputCommand> oldest = GetFirstQueuedCommand();
             if (oldest.Key < serverTick)
             {
+                TraceExpiredAttack(oldest.Value, serverTick);
                 serverInputQueue.Remove(oldest.Key);
                 continue;
             }
@@ -786,6 +859,13 @@ public class PlayerMotor : NetworkBehaviour
         }
 
         return false;
+    }
+
+    private void TraceExpiredAttack(HybridInputCommand command, uint serverTick)
+    {
+        if (GameManager.TraceAttackInputs && (command.ActionFlags & HybridInputAction.Attack) != 0)
+            Debug.Log($"[AttackInput] client={OwnerClientId} inputTick={command.Tick} " +
+                $"serverTick={serverTick} dropped=expired");
     }
 
     /// <summary>
@@ -1028,7 +1108,11 @@ public class PlayerMotor : NetworkBehaviour
         bool jump = playerStats == null || !playerStats.IsDead ? JumpRequest : false;
         JumpRequest = false;
         byte actions = pendingActionFlags;
+        bool attackRequested = (actions & HybridInputAction.Attack) != 0;
+        float attackYaw = hasPendingAttackYaw ? pendingAttackYaw : transform.eulerAngles.y;
         pendingActionFlags = HybridInputAction.None;
+        hasPendingAttackYaw = false;
+        pendingAttackYaw = 0f;
 
         Vector3 moveDirection = ResolveWorldMoveDirection(InputDirection);
         RootMotionSample rootMotion = rootMotionRelay != null
@@ -1055,6 +1139,7 @@ public class PlayerMotor : NetworkBehaviour
             MoveDirection = moveDirection,
             Jump = jump,
             ActionFlags = actions,
+            AttackYaw = attackRequested ? attackYaw : 0f,
             MovementLocked = movementLocked,
             RootMotionDelta = rootMotion.WorldDelta,
             RootMotionYaw = rootMotion.YawDelta,
@@ -1391,6 +1476,9 @@ public class PlayerMotor : NetworkBehaviour
         command.RootMotionYaw = HybridMotionSimulator.IsFinite(command.RootMotionYaw)
             ? Mathf.Clamp(command.RootMotionYaw, -90f, 90f)
             : 0f;
+        command.AttackYaw = HybridMotionSimulator.IsFinite(command.AttackYaw)
+            ? Mathf.Repeat(command.AttackYaw, 360f)
+            : transform.eulerAngles.y;
         command.ScriptedMotionDelta = HybridMotionSimulator.SanitizeScriptedMotion(
             command.ScriptedMotionDelta,
             Mathf.Max(0.05f, 8f * Mathf.Max(0.0001f, Time.fixedDeltaTime)));
@@ -1404,6 +1492,7 @@ public class PlayerMotor : NetworkBehaviour
     private static bool IsValidCommand(HybridInputCommand command)
     {
         return HybridMotionSimulator.IsFinite(command.MoveDirection)
+            && HybridMotionSimulator.IsFinite(command.AttackYaw)
             && HybridMotionSimulator.IsFinite(command.RootMotionDelta)
             && HybridMotionSimulator.IsFinite(command.RootMotionYaw)
             && HybridMotionSimulator.IsFinite(command.ScriptedMotionDelta)
