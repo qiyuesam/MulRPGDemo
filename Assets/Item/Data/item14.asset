@@ -78,3 +78,5 @@ MonoBehaviour:
     lungeDuration: 0
     cooldown: 0.5
   animatorOverride: {fileID: 22100000, guid: c0b9aec3d85a4f043be76c5c7c7a9072, type: 2}
+  characterModelPrefab: {fileID: 2797128042715000852, guid: b70b99e5a8a474b438e08193e49ee63d, type: 3}
+  useGreatSwordRolls: 1

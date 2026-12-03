@@ -22,6 +22,7 @@ GameObject:
   - component: {fileID: 894511730865785957}
   - component: {fileID: 8011038469173829784}
   - component: {fileID: 4271031498362855097}
+  - component: {fileID: 2390014936573755668}
   m_Layer: 8
   m_Name: Player
   m_TagString: Player
@@ -284,6 +285,19 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: f4aa77142fc70194384cb6fd4cf83e43, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
+--- !u!114 &2390014936573755668
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1330342073699686910}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 3b71d144e03f95b44b72d11fef038564, type: 3}
+  m_Name:
+  m_EditorClassIdentifier:
+  markerMaterial: {fileID: 2100000, guid: e68e6e6ca71df954e8de21257bdc2ce5, type: 2}
 --- !u!1 &5778441824257239097
 GameObject:
   m_ObjectHideFlags: 0

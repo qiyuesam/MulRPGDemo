@@ -110,6 +110,8 @@ public class PlayerController : NetworkBehaviour
         Vector2 move = InputControls.Gameplay.Move.ReadValue<Vector2>();
         if (motor != null)
             motor.SetInput(new Vector3(move.x, 0f, move.y), false);
+        if (InputControls.Gameplay.Roll.triggered)
+            motor?.RequestRoll();
         if (InputControls.Gameplay.Jump.triggered)
         {
             motor?.SetInput(motor.InputDirection, true);

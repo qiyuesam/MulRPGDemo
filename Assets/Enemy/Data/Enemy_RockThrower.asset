@@ -1,0 +1,41 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 97663574e196bd24db5692ca6d849845, type: 3}
+  m_Name: Enemy_RockThrower
+  m_EditorClassIdentifier: 
+  enemyId: rock_thrower
+  displayName: "\u788E\u5CA9\u6295\u63B7\u8005"
+  maxHp: 70
+  defense: 4
+  moveSpeed: 3
+  detectionRadius: 8
+  leashRadius: 16
+  minimumRange: 3.5
+  deathSeconds: 1.5
+  phaseTwoThreshold: 0
+  attacks:
+  - shape: 2
+    damage: 14
+    range: 8
+    radius: 1.7
+    angle: 360
+    windup: 0.95
+    recovery: 0.4
+    cooldown: 1
+  phaseTwoAttacks: []
+  drops:
+  - itemId: 11
+    count: 1
+    chance: 1
+  - itemId: 6
+    count: 1
+    chance: 0.3

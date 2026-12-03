@@ -14,3 +14,4 @@ MonoBehaviour:
   m_EditorClassIdentifier: 
   quests:
   - {fileID: 11400000, guid: 963364f9c7c3feb4dae03f2c9e506f24, type: 2}
+  - {fileID: 11400000, guid: 279368da016d4f0498c68b13d9533dd6, type: 2}

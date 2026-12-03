@@ -25,6 +25,8 @@ public struct CompactPlayerSnapshot : INetworkSerializable
     public short VelZ;
     public byte Flags;
     public byte ActionFlags;
+    public PlayerRollAnimation RollAnimation;
+    public uint RollStartTick;
 
     public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
     {
@@ -40,6 +42,11 @@ public struct CompactPlayerSnapshot : INetworkSerializable
         serializer.SerializeValue(ref VelZ);
         serializer.SerializeValue(ref Flags);
         serializer.SerializeValue(ref ActionFlags);
+        serializer.SerializeValue(ref RollAnimation);
+        if (RollAnimation != PlayerRollAnimation.None)
+            serializer.SerializeValue(ref RollStartTick);
+        else if (serializer.IsReader)
+            RollStartTick = 0u;
     }
 
     public static CompactPlayerSnapshot FromState(HybridMotionState state, ulong objectId)
@@ -58,6 +65,8 @@ public struct CompactPlayerSnapshot : INetworkSerializable
             VelZ = EncodeCentimetres(state.Velocity.z),
             Flags = state.Grounded ? GroundedFlag : (byte)0,
             ActionFlags = state.ActionFlags,
+            RollAnimation = state.RollAnimation,
+            RollStartTick = state.RollStartTick,
         };
     }
 
@@ -72,6 +81,8 @@ public struct CompactPlayerSnapshot : INetworkSerializable
             Yaw = Yaw * (360f / 65535f),
             Grounded = (Flags & GroundedFlag) != 0,
             ActionFlags = ActionFlags,
+            RollAnimation = RollAnimation,
+            RollStartTick = RollStartTick,
         };
     }
 

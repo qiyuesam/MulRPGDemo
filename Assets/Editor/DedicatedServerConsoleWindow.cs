@@ -4,8 +4,6 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
-using System.Net;
-using System.Net.Sockets;
 using System.Text;
 using System.Text.RegularExpressions;
 using UnityEditor;
@@ -14,13 +12,6 @@ using UnityEngine;
 public sealed class DedicatedServerConsoleWindow : EditorWindow
 {
     private static readonly string[] LogFilters = { "全部", "连接与装备", "攻击", "错误" };
-    private static readonly string[] Weapons = { "无测试武器", "大剑（14）", "太刀（15）" };
-    private static readonly int[] WeaponIds = { 0, 14, 15 };
-
-    [SerializeField] private string bindAddress = "127.0.0.1";
-    [SerializeField] private int port = 7777;
-    [SerializeField] private int weaponId = 15;
-    [SerializeField] private bool traceAttacks = true;
     [SerializeField] private int processId;
     [SerializeField] private long startTicks;
     [SerializeField] private string logPath;
@@ -32,22 +23,12 @@ public sealed class DedicatedServerConsoleWindow : EditorWindow
     private int visibleLines;
     private int logFilter;
     private bool followLog = true;
-    private bool readLaunchSettings;
     private Vector2 scroll;
     private GUIStyle logStyle;
     private double nextPoll;
 
     private static string Executable => Path.GetFullPath(
         Path.Combine(Application.dataPath, "..", DedicatedServerBuild.ExecutablePath));
-
-    [MenuItem("Tools/联机/无头服务器控制台")]
-    public static void Open()
-    {
-        var window = GetWindow<DedicatedServerConsoleWindow>();
-        window.titleContent = new GUIContent("无头服务器");
-        window.minSize = new Vector2(420, 315);
-        window.Show();
-    }
 
     private void OnEnable()
     {
@@ -69,28 +50,13 @@ public sealed class DedicatedServerConsoleWindow : EditorWindow
     {
         DrawStatus();
         EditorGUILayout.Space(6);
-        EditorGUILayout.LabelField("下次启动配置", EditorStyles.boldLabel);
-        bindAddress = EditorGUILayout.TextField("监听地址", bindAddress);
-        port = EditorGUILayout.IntField("端口", port);
-        if (Array.IndexOf(WeaponIds, weaponId) >= 0)
-            weaponId = EditorGUILayout.IntPopup("测试武器", weaponId, Weapons, WeaponIds);
-        else
-            weaponId = EditorGUILayout.IntField("测试武器 ID", weaponId);
-        traceAttacks = EditorGUILayout.Toggle("记录攻击输入", traceAttacks);
+        EditorGUILayout.HelpBox("请运行项目根目录的 Start-JavaServer.bat，在 CMD 中管理联机服务。", MessageType.Info);
 
         using (new EditorGUILayout.HorizontalScope())
         {
-            using (new EditorGUI.DisabledScope(server != null || !File.Exists(Executable)))
-                if (GUILayout.Button("启动")) StartServer();
             using (new EditorGUI.DisabledScope(server == null))
-            {
-                if (GUILayout.Button("停止")) StopServer();
-                if (GUILayout.Button("应用配置并重启")) RestartServer();
-            }
-            if (GUILayout.Button("查找运行中的服务端")) DiscoverServer();
+                if (GUILayout.Button("停止旧 Unity 服务端")) StopServer();
         }
-        if (server == null && !File.Exists(Executable))
-            EditorGUILayout.HelpBox("请通过 Tools → 联机 → 构建 Windows 无头服务器生成可执行文件。", MessageType.Info);
         if (!string.IsNullOrEmpty(message))
             EditorGUILayout.HelpBox(message, MessageType.Warning);
 
@@ -164,15 +130,6 @@ public sealed class DedicatedServerConsoleWindow : EditorWindow
         {
             if (log.Refresh())
                 UpdateLogView();
-            if (readLaunchSettings && log.Endpoint != null)
-            {
-                bindAddress = log.Address;
-                port = log.Port;
-                weaponId = log.WeaponId;
-                traceAttacks = log.TraceAttacks;
-                readLaunchSettings = false;
-                Repaint();
-            }
         }
         catch (IOException)
         {
@@ -293,7 +250,6 @@ public sealed class DedicatedServerConsoleWindow : EditorWindow
             return;
         }
         SelectLog(file);
-        readLaunchSettings = true;
         message = null;
     }
 
@@ -327,63 +283,6 @@ public sealed class DedicatedServerConsoleWindow : EditorWindow
         return nearest;
     }
 
-    private bool CheckSettings(out string address)
-    {
-        address = null;
-        if (!IPAddress.TryParse(bindAddress, out IPAddress ip) || ip.AddressFamily != AddressFamily.InterNetwork)
-            message = "监听地址需要是 IPv4 地址。";
-        else if (port < 1 || port > 65535)
-            message = "端口范围为 1–65535。";
-        else if (weaponId < 0)
-            message = "测试武器 ID 需要是非负整数。";
-        else if (!File.Exists(Executable))
-            message = "未找到服务端构建。";
-        else
-        {
-            address = ip.ToString();
-            message = null;
-        }
-        return address != null;
-    }
-
-    private void StartServer()
-    {
-        if (server != null || !CheckSettings(out string address))
-            return;
-
-        string directory = Path.GetDirectoryName(Executable);
-        string timestamp = DateTime.Now.ToString("yyyyMMdd-HHmmssfff", CultureInfo.InvariantCulture);
-        string file = Path.Combine(directory, $"Server-{port}-{timestamp}.log");
-        string arguments = $"-batchmode -nographics -server -bind {address} -port {port} -logFile \"{file}\"";
-        if (weaponId > 0)
-            arguments += $" -test-weapon-id {weaponId}";
-        if (traceAttacks)
-            arguments += " -trace-attacks";
-
-        try
-        {
-            server = Process.Start(new ProcessStartInfo(Executable, arguments)
-            {
-                WorkingDirectory = directory,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WindowStyle = ProcessWindowStyle.Hidden
-            });
-            if (server == null)
-            {
-                message = "无法启动服务端进程。";
-                return;
-            }
-            processId = server.Id;
-            SelectLog(file);
-            startTicks = server.HasExited ? 0 : server.StartTime.ToUniversalTime().Ticks;
-        }
-        catch (Win32Exception error)
-        {
-            message = $"启动失败。{error.Message}";
-        }
-    }
-
     private bool StopServer()
     {
         if (server == null)
@@ -415,19 +314,12 @@ public sealed class DedicatedServerConsoleWindow : EditorWindow
         }
     }
 
-    private void RestartServer()
-    {
-        if (CheckSettings(out _) && StopServer())
-            StartServer();
-    }
-
     private void ForgetProcess()
     {
         server?.Dispose();
         server = null;
         processId = 0;
         startTicks = 0;
-        readLaunchSettings = false;
     }
 
     private void SelectLog(string path)

@@ -7,7 +7,8 @@ public enum GameMode
     Local,
     Host,
     Client,
-    Server
+    Server,
+    JavaRoom
 }
 
 public sealed class GameFlowController : IDisposable
@@ -24,7 +25,7 @@ public sealed class GameFlowController : IDisposable
     {
         this.networkSession = networkSession;
         this.playerSpawner = playerSpawner;
-        networkSession.ClientDisconnected += OnClientDisconnected;
+        networkSession.ClientStopped += OnClientStopped;
     }
 
     public void StartSinglePlayer()
@@ -36,58 +37,6 @@ public sealed class GameFlowController : IDisposable
             StopNetworkSession();
 
         EnterLocalMode(false);
-    }
-
-    public void StartHost()
-    {
-        if (CurrentMode == GameMode.Host)
-        {
-            Debug.Log("已经是 Host 模式");
-            return;
-        }
-
-        PrepareNetworkMode(GameMode.Host);
-        if (networkSession.StartHost())
-        {
-            Debug.Log("房间已创建（Host），等待其他玩家加入...");
-            return;
-        }
-
-        Debug.LogError("启动 Host 失败！回退到本地模式");
-        EnterLocalMode(true);
-    }
-
-    public void StartClient(string address)
-    {
-        if (CurrentMode == GameMode.Client)
-        {
-            Debug.Log("已经是 Client 模式");
-            return;
-        }
-
-        PrepareNetworkMode(GameMode.Client);
-        if (networkSession.StartClient(address))
-        {
-            Debug.Log("正在加入房间...");
-            return;
-        }
-
-        Debug.LogError("加入房间失败！回退到本地模式");
-        EnterLocalMode(true);
-    }
-
-    public bool StartDedicatedServer(int testWeaponId)
-    {
-        if (CurrentMode != GameMode.None)
-            return false;
-
-        playerSpawner.PrepareDedicatedServer(testWeaponId);
-        CurrentMode = GameMode.Server;
-        if (networkSession.StartServer())
-            return true;
-
-        CurrentMode = GameMode.None;
-        return false;
     }
 
     public void ShutdownNetwork()
@@ -103,17 +52,7 @@ public sealed class GameFlowController : IDisposable
 
     public void Dispose()
     {
-        networkSession.ClientDisconnected -= OnClientDisconnected;
-    }
-
-    private void PrepareNetworkMode(GameMode targetMode)
-    {
-        if (CurrentMode == GameMode.Local)
-            playerSpawner.SaveAndDestroyLocalPlayer();
-        else if (IsNetworkMode(CurrentMode))
-            StopNetworkSession();
-
-        CurrentMode = targetMode;
+        networkSession.ClientStopped -= OnClientStopped;
     }
 
     private void StopNetworkSession()
@@ -131,13 +70,15 @@ public sealed class GameFlowController : IDisposable
         }
     }
 
-    private void OnClientDisconnected(ulong clientId)
+    private void OnClientStopped()
     {
-        if (suppressDisconnectFallback || !IsNetworkMode(CurrentMode) || CurrentMode == GameMode.Server)
+        if (suppressDisconnectFallback || (CurrentMode != GameMode.Client && CurrentMode != GameMode.Host))
             return;
 
-        if (clientId == networkSession.LocalClientId)
-            EnterLocalMode(true);
+        // NGO reports the server's ID on a transport disconnect. Wait for
+        // session shutdown so its scene objects have already been despawned.
+        EnterLocalMode(false);
+        UIManager.Instance?.OpenNetworkPanel();
     }
 
     private void EnterLocalMode(bool stopNetworkFirst)

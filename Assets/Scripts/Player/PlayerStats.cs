@@ -8,7 +8,7 @@ using UnityEngine;
 /// 玩家属性汇总器 —— 基础属性 + 装备加成 = 最终属性
 /// 挂在 Player 预制体上，与 Equipment 同级
 /// </summary>
-public class PlayerStats : NetworkBehaviour
+public class PlayerStats : NetworkBehaviour, IDamageTarget
 {
     // ===== 基础属性 =====
     [Header("基础属性")]
@@ -45,6 +45,23 @@ public class PlayerStats : NetworkBehaviour
     public int CurrentHp=>currentHp.Value;
     public int CurrentMp=>currentMp.Value;
     public bool IsDead => currentHp.Value <= 0;
+
+    Transform IDamageTarget.DamageOrigin => transform;
+    bool IDamageTarget.CanTakeDamage => !IsDead && (!IsSpawned || IsServer);
+    EffectRunner IDamageTarget.DefenseEffects => effectRunner;
+
+    int IDamageTarget.TakeDamage(CombatHit hit, int amount)
+    {
+        int previous = CurrentHp;
+        if (amount > 0 && !IsDead)
+            ChangeHp(-amount);
+        return previous - CurrentHp;
+    }
+
+    void IDamageTarget.ApplyDamageOverTime(CombatHit hit, float damage, float duration)
+    {
+        effectRunner?.ApplyDamageOverTime(damage, duration);
+    }
 
     // ===== 最终属性（只读）=====
     public int Attack         => finalAttributes.attack;

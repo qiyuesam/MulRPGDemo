@@ -43,6 +43,10 @@ public class PlayerMotor : NetworkBehaviour
     // Kept for prefab compatibility with the previous motor inspector.
     [SerializeField] private float rotationSmoothTime = 0.1f;
     [SerializeField] private float turnSpeed = 720f;
+    [SerializeField, Min(0f)] private float rollDistance = 2.2f;
+
+    internal const int RollDurationTicks = 45;
+    private const int RollTravelTicks = 26;
 
     [Header("Gravity")]
     [SerializeField] private float gravity = -9.81f;
@@ -83,11 +87,17 @@ public class PlayerMotor : NetworkBehaviour
     public int PendingServerCommandCount => serverInputQueue != null ? serverInputQueue.Count : 0;
     public float PendingScriptedMotionDistance => scriptedMotionDistanceRemaining;
     public float LastServerPositionError { get; private set; }
+    public bool IsRolling => localState.RollAnimation != PlayerRollAnimation.None;
+    internal HybridMotionState RollRenderState => IsSpawned && !IsOwner && !IsServer
+        ? remoteTargetState : localState;
 
     private CharacterController characterController;
     private PlayerStats playerStats;
     private CombatSystem combat;
+    private Equipment equipment;
     private RootMotionRelay rootMotionRelay;
+    private bool hasPendingRoll;
+    private Vector3 pendingRollDirection;
 
     // Fixed-tick gameplay motion profile.  Combat (and future dodge/
     // knockback systems) enqueue a profile instead of moving the
@@ -121,6 +131,9 @@ public class PlayerMotor : NetworkBehaviour
     private uint lastAckTick;
     private uint lastReceivedInputTick;
     private uint lastProcessedInputTick;
+    private uint lastServerAttackTick;
+    private HybridInputCommand lateAttackCommand;
+    private const uint MaxLateAttackTicks = 15;
     private HybridInputCommand lastServerCommand;
     private bool hasServerInput;
     private byte pendingActionFlags;
@@ -151,6 +164,7 @@ public class PlayerMotor : NetworkBehaviour
         characterController = GetComponent<CharacterController>();
         playerStats = GetComponent<PlayerStats>();
         combat = GetComponent<CombatSystem>();
+        equipment = GetComponent<Equipment>();
 
         predictionBufferSize = Mathf.Clamp(predictionBufferSize, 8, 512);
         predictionBuffer = new PredictionFrame[predictionBufferSize];
@@ -224,6 +238,8 @@ public class PlayerMotor : NetworkBehaviour
         if (serverStateHistory != null)
             Array.Clear(serverStateHistory, 0, serverStateHistory.Length);
         serverInputQueue.Clear();
+        lastServerAttackTick = 0;
+        lateAttackCommand = default;
         ClearScriptedMotion();
         pendingActionFlags = HybridInputAction.None;
         hasPendingAttackYaw = false;
@@ -231,6 +247,7 @@ public class PlayerMotor : NetworkBehaviour
         predictedMovementLockTicks = 0;
         InputDirection = Vector3.zero;
         JumpRequest = false;
+        hasPendingRoll = false;
 
         if (IsServer)
         {
@@ -262,6 +279,8 @@ public class PlayerMotor : NetworkBehaviour
         serverStateInitialized = false;
         remoteTargetInitialized = false;
         serverInputQueue?.Clear();
+        lastServerAttackTick = 0;
+        lateAttackCommand = default;
         lastServerCommand = default;
         hasServerInput = false;
         lastReceivedInputTick = 0;
@@ -277,6 +296,7 @@ public class PlayerMotor : NetworkBehaviour
         predictedMovementLockTicks = 0;
         InputDirection = Vector3.zero;
         JumpRequest = false;
+        hasPendingRoll = false;
         ClearScriptedMotion();
         if (predictionBuffer != null)
             Array.Clear(predictionBuffer, 0, predictionBuffer.Length);
@@ -307,6 +327,8 @@ public class PlayerMotor : NetworkBehaviour
             Array.Clear(serverStateHistory, 0, serverStateHistory.Length);
         serverInputQueue?.Clear();
         localTick = 0;
+        lastServerAttackTick = 0;
+        lateAttackCommand = default;
         nextInputSendTick = 0u;
         lastAckTick = 0;
         lastAckSimulationTick = 0u;
@@ -324,6 +346,7 @@ public class PlayerMotor : NetworkBehaviour
         predictedMovementLockTicks = 0;
         InputDirection = Vector3.zero;
         JumpRequest = false;
+        hasPendingRoll = false;
         LastServerPositionError = 0f;
         ClearScriptedMotion();
         localState = CreateStateFromTransform();
@@ -501,16 +524,23 @@ public class PlayerMotor : NetworkBehaviour
         predictedMovementLockTicks = Mathf.Max(predictedMovementLockTicks, 1);
     }
 
-    private void ProcessAttackIntent(HybridInputCommand command)
+    private void ProcessAttackIntent(HybridInputCommand command, uint lateServerTick = 0)
     {
         if (combat == null || (command.ActionFlags & HybridInputAction.Attack) == 0)
             return;
 
+        if (IsSpawned && IsServer && !IsOwner)
+        {
+            if (command.Tick <= lastServerAttackTick)
+                return;
+            lastServerAttackTick = command.Tick;
+        }
+
         Vector3 direction = Quaternion.Euler(0f, command.AttackYaw, 0f) * Vector3.forward;
-        bool started = combat.HandleAttackCommand(command.Tick, direction);
+        bool started = combat.HandleAttackCommand(lateServerTick != 0 ? lateServerTick : command.Tick, direction);
         if (IsServer && GameManager.TraceAttackInputs)
             Debug.Log($"[AttackInput] client={OwnerClientId} inputTick={command.Tick} " +
-                $"serverTick={NetworkTickClock.Instance?.CurrentTick} started={started} sequence={combat.AttackSequence}");
+                $"serverTick={NetworkTickClock.Instance?.CurrentTick} late={lateServerTick != 0} started={started} sequence={combat.AttackSequence}");
     }
 
     /// <summary>
@@ -596,11 +626,87 @@ public class PlayerMotor : NetworkBehaviour
             JumpRequest = true;
     }
 
+    public void RequestRoll()
+    {
+        if ((IsSpawned && !IsOwner) || IsRolling)
+            return;
+
+        Vector3 direction = ResolveWorldMoveDirection();
+        if (IsSpawned && !IsServer)
+            RequestRollServerRpc(direction);
+        else
+            QueueRoll(direction);
+    }
+
+    [ServerRpc]
+    private void RequestRollServerRpc(Vector3 direction)
+    {
+        QueueRoll(direction);
+    }
+
+    private void QueueRoll(Vector3 direction)
+    {
+        if (!HybridMotionSimulator.IsFinite(direction))
+            return;
+
+        pendingRollDirection = HybridMotionSimulator.SanitizeMoveDirection(direction);
+        hasPendingRoll = true;
+    }
+
+    private void StartPendingRoll(ref HybridMotionState state, uint tick)
+    {
+        if (!hasPendingRoll)
+            return;
+
+        hasPendingRoll = false;
+        if (!state.Grounded || state.RollAnimation != PlayerRollAnimation.None
+            || (playerStats != null && playerStats.IsDead)
+            || (combat != null && combat.IsAttacking))
+            return;
+
+        float travelYaw = pendingRollDirection.sqrMagnitude > 0.0001f
+            ? Mathf.Atan2(pendingRollDirection.x, pendingRollDirection.z) * Mathf.Rad2Deg
+            : state.Yaw;
+        float relativeYaw = Mathf.DeltaAngle(state.Yaw, travelYaw);
+        bool useGreatSwordRolls = (equipment?.GetWeapon() as WeaponData)?.useGreatSwordRolls == true;
+        PlayerRollAnimation animation;
+        if (Mathf.Abs(relativeYaw) >= 135f)
+            animation = useGreatSwordRolls ? PlayerRollAnimation.GreatSwordRollBack : PlayerRollAnimation.RollBack;
+        else if (useGreatSwordRolls && relativeYaw > 45f)
+            animation = PlayerRollAnimation.GreatSwordRollRight;
+        else if (useGreatSwordRolls && relativeYaw < -45f)
+            animation = PlayerRollAnimation.GreatSwordRollLeft;
+        else
+            animation = useGreatSwordRolls ? PlayerRollAnimation.GreatSwordRollFront : PlayerRollAnimation.RollFront;
+
+        state.RollStartTick = tick;
+        state.RollAnimation = animation;
+        state.Yaw = Mathf.Repeat(travelYaw - GetRollTravelOffset(animation), 360f);
+        ClearScriptedMotion();
+    }
+
+    private static float GetRollTravelOffset(PlayerRollAnimation animation)
+    {
+        switch (animation)
+        {
+            case PlayerRollAnimation.RollBack:
+            case PlayerRollAnimation.GreatSwordRollBack:
+                return 180f;
+            case PlayerRollAnimation.GreatSwordRollLeft:
+                return -90f;
+            case PlayerRollAnimation.GreatSwordRollRight:
+                return 90f;
+            default:
+                return 0f;
+        }
+    }
+
     private void SimulateLocalTick()
     {
         localTick = NetworkTickClock.Instance != null
             ? NetworkTickClock.Instance.CurrentTick
             : localTick + 1u;
+        StartPendingRoll(ref localState, localTick);
         HybridInputCommand command = BuildInputCommand(localTick);
         localState = SimulateState(localState, command, localTick);
         command.PredictedPosition = localState.Position;
@@ -615,6 +721,8 @@ public class PlayerMotor : NetworkBehaviour
         localTick = NetworkTickClock.Instance != null
             ? NetworkTickClock.Instance.CurrentTick
             : localTick + 1u;
+        if (hostAuthoritative)
+            StartPendingRoll(ref localState, localTick);
         HybridInputCommand command = BuildInputCommand(localTick);
         if (hostAuthoritative)
         {
@@ -655,6 +763,11 @@ public class PlayerMotor : NetworkBehaviour
             serverState = CreateStateFromTransform();
             serverStateInitialized = true;
         }
+
+        uint serverTick = NetworkTickClock.Instance != null
+            ? NetworkTickClock.Instance.CurrentTick
+            : serverState.SimulationTick + 1u;
+        StartPendingRoll(ref serverState, serverTick);
 
         HybridInputCommand command = lastServerCommand;
         bool isNewInput = TryDequeueServerCommand(out HybridInputCommand dequeued);
@@ -699,6 +812,14 @@ public class PlayerMotor : NetworkBehaviour
             }
         }
 
+        if (lateAttackCommand.Tick != 0)
+        {
+            if (serverTick >= lateAttackCommand.Tick && serverTick - lateAttackCommand.Tick <= MaxLateAttackTicks)
+                ProcessAttackIntent(lateAttackCommand, serverTick);
+            else
+                TraceExpiredAttack(lateAttackCommand, serverTick);
+            lateAttackCommand = default;
+        }
         if (isNewInput)
             ProcessAttackIntent(command);
 
@@ -744,9 +865,6 @@ public class PlayerMotor : NetworkBehaviour
         // Never apply a client-authored scripted displacement.  The server
         // profile is enqueued by the authoritative CombatSystem callback.
         serverSimulationCommand.ScriptedMotionDelta = ConsumeScriptedMotionDelta();
-        uint serverTick = NetworkTickClock.Instance != null
-            ? NetworkTickClock.Instance.CurrentTick
-            : serverState.SimulationTick + 1u;
         serverState = SimulateState(serverState, serverSimulationCommand, serverTick);
         if (isNewInput)
         {
@@ -784,28 +902,24 @@ public class PlayerMotor : NetworkBehaviour
         if (!IsServer || batch.Commands == null)
             return;
 
+        uint serverTick = NetworkTickClock.Instance != null ? NetworkTickClock.Instance.CurrentTick : 0u;
         int count = Mathf.Clamp(batch.Count, 0, batch.Commands.Length);
         for (int i = 0; i < count; i++)
         {
             HybridInputCommand command = batch.Commands[i];
-            if (!IsValidCommand(command))
-                continue;
-            if (command.Tick == 0u
-                || command.Tick <= lastProcessedInputTick
-                || serverInputQueue.ContainsKey(command.Tick))
+            if (command.Tick == 0u || !IsValidCommand(command))
                 continue;
 
             // Commands now live in the same global tick domain as the server
-            // simulation. Commands for past ticks are stale; commands too far
-            // in the future are malformed or a broken clock.
-            uint serverTick = NetworkTickClock.Instance != null
-                ? NetworkTickClock.Instance.CurrentTick
-                : 0u;
-            if (command.Tick < serverTick)
+            // simulation. Continuous movement expires with its tick. An
+            // attack click can still be considered at the current server tick.
+            if (command.Tick < serverTick || command.Tick <= lastProcessedInputTick)
             {
-                TraceExpiredAttack(command, serverTick);
+                RememberLateAttack(command, serverTick);
                 continue;
             }
+            if (serverInputQueue.ContainsKey(command.Tick))
+                continue;
             if (command.Tick > serverTick + (uint)Mathf.Max(8, maxCommandLead))
             {
                 Debug.LogWarning($"[HybridMotion] Dropping over-lead input tick {command.Tick} from {OwnerClientId}, server tick {serverTick}");
@@ -845,7 +959,7 @@ public class PlayerMotor : NetworkBehaviour
             KeyValuePair<uint, HybridInputCommand> oldest = GetFirstQueuedCommand();
             if (oldest.Key < serverTick)
             {
-                TraceExpiredAttack(oldest.Value, serverTick);
+                RememberLateAttack(oldest.Value, serverTick);
                 serverInputQueue.Remove(oldest.Key);
                 continue;
             }
@@ -859,6 +973,20 @@ public class PlayerMotor : NetworkBehaviour
         }
 
         return false;
+    }
+
+    private void RememberLateAttack(HybridInputCommand command, uint serverTick)
+    {
+        if ((command.ActionFlags & HybridInputAction.Attack) == 0 ||
+            command.Tick <= lastServerAttackTick || command.Tick <= lateAttackCommand.Tick)
+            return;
+
+        // Keep the newest click within a short grace period. Movement, jump
+        // and root motion still expire at their original simulation tick.
+        if (serverTick >= command.Tick && serverTick - command.Tick <= MaxLateAttackTicks)
+            lateAttackCommand = command;
+        else
+            TraceExpiredAttack(command, serverTick);
     }
 
     private void TraceExpiredAttack(HybridInputCommand command, uint serverTick)
@@ -1018,7 +1146,9 @@ public class PlayerMotor : NetworkBehaviour
         float error = Vector3.Distance(frame.State.Position, authoritativeState.Position);
         float yawError = Mathf.Abs(Mathf.DeltaAngle(frame.State.Yaw, authoritativeState.Yaw));
         LastServerPositionError = error;
-        if (error <= positionErrorThreshold && yawError <= 2f)
+        if (error <= positionErrorThreshold && yawError <= 2f
+            && frame.State.RollAnimation == authoritativeState.RollAnimation
+            && frame.State.RollStartTick == authoritativeState.RollStartTick)
             return;
 
         reconcileCount++;
@@ -1114,7 +1244,7 @@ public class PlayerMotor : NetworkBehaviour
         hasPendingAttackYaw = false;
         pendingAttackYaw = 0f;
 
-        Vector3 moveDirection = ResolveWorldMoveDirection(InputDirection);
+        Vector3 moveDirection = ResolveWorldMoveDirection();
         RootMotionSample rootMotion = rootMotionRelay != null
             ? rootMotionRelay.Consume()
             : default;
@@ -1149,9 +1279,9 @@ public class PlayerMotor : NetworkBehaviour
         };
     }
 
-    private Vector3 ResolveWorldMoveDirection(Vector3 input)
+    internal Vector3 ResolveWorldMoveDirection()
     {
-        input = HybridMotionSimulator.SanitizeMoveDirection(input);
+        Vector3 input = HybridMotionSimulator.SanitizeMoveDirection(InputDirection);
         float magnitude = input.magnitude;
         if (magnitude <= 0.0001f)
             return Vector3.zero;
@@ -1183,6 +1313,32 @@ public class PlayerMotor : NetworkBehaviour
         Vector3 currentPosition = transform.position;
         if (!HybridMotionSimulator.IsFinite(state.Position))
             state.Position = currentPosition;
+
+        bool rolling = state.RollAnimation != PlayerRollAnimation.None;
+        if (rolling)
+        {
+            command.RootMotionDelta = Vector3.zero;
+            command.RootMotionYaw = 0f;
+            uint elapsedTicks = stateTick - state.RollStartTick;
+            if (elapsedTicks >= RollDurationTicks || (playerStats != null && playerStats.IsDead))
+            {
+                state.RollAnimation = PlayerRollAnimation.None;
+                state.RollStartTick = 0u;
+                rolling = false;
+            }
+            else
+            {
+                uint priorTicks = state.SimulationTick < state.RollStartTick ? 0u
+                    : state.SimulationTick - state.RollStartTick + 1u;
+                float previousProgress = Mathf.Clamp01(priorTicks / (float)RollTravelTicks);
+                float progress = Mathf.Clamp01((elapsedTicks + 1u) / (float)RollTravelTicks);
+                float distance = rollDistance * (Mathf.SmoothStep(0f, 1f, progress)
+                    - Mathf.SmoothStep(0f, 1f, previousProgress));
+                float travelYaw = state.Yaw + GetRollTravelOffset(state.RollAnimation);
+                command.ScriptedMotionDelta = Quaternion.Euler(0f, travelYaw, 0f) * Vector3.forward * distance;
+                command.MovementLocked = true;
+            }
+        }
 
         bool grounded = state.Grounded;
         if (characterController != null && state.SimulationTick == 0)
@@ -1216,7 +1372,7 @@ public class PlayerMotor : NetworkBehaviour
             command.ScriptedMotionDelta,
             deltaTime);
 
-        transform.rotation = Quaternion.Euler(0f, step.Yaw, 0f);
+        transform.rotation = Quaternion.Euler(0f, rolling ? state.Yaw : step.Yaw, 0f);
         CollisionFlags flags = CollisionFlags.None;
         if (characterController != null && characterController.enabled)
             flags = characterController.Move(step.Motion);

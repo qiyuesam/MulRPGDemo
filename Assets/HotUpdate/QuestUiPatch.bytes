@@ -1,0 +1,12 @@
+function sort_priority(quest_id, status)
+    if status == 'ReadyToTurnIn' then
+        return 0
+    end
+    if status == 'Active' then
+        return 1
+    end
+    if status == 'Available' then
+        return 2
+    end
+    return 3
+end

@@ -17,6 +17,8 @@ public class QuestUI : UIPanel
         public bool fromGiver;
         public QuestDefinition definition;
         public QuestState state;
+        public int displayPriority;
+        public int originalIndex;
     }
 
     [Header("面板")]
@@ -50,11 +52,13 @@ public class QuestUI : UIPanel
         if (closeButton != null)
             closeButton.onClick.AddListener(Close);
 
+        QuestUiPatch.Changed += Refresh;
         SetPanelActive(false);
     }
 
     private void OnDestroy()
     {
+        QuestUiPatch.Changed -= Refresh;
         UnsubscribeLog();
 
         if (closeButton != null)
@@ -123,6 +127,7 @@ public class QuestUI : UIPanel
 
         UpdateHeader();
         BuildItems();
+        SortItems();
 
         if (items.Count == 0)
         {
@@ -213,6 +218,24 @@ public class QuestUI : UIPanel
             entries[i].SetSelected(i == index);
 
         ShowDetail(item);
+    }
+
+    private void SortItems()
+    {
+        for (int i = 0; i < items.Count; i++)
+        {
+            QuestListItem item = items[i];
+            if (!QuestUiPatch.TryGetPriority(item.questId, item.state?.status, out item.displayPriority))
+                return;
+
+            item.originalIndex = i;
+        }
+
+        items.Sort((left, right) =>
+        {
+            int priority = left.displayPriority.CompareTo(right.displayPriority);
+            return priority != 0 ? priority : left.originalIndex.CompareTo(right.originalIndex);
+        });
     }
 
     private void ShowDetail(QuestListItem item)

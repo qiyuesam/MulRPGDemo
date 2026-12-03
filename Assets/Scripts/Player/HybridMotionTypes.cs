@@ -116,6 +116,8 @@ public struct HybridMotionState : INetworkSerializable, IEquatable<HybridMotionS
     public float Yaw;
     public bool Grounded;
     public byte ActionFlags;
+    public PlayerRollAnimation RollAnimation;
+    public uint RollStartTick;
 
     public Quaternion Rotation => Quaternion.Euler(0f, Yaw, 0f);
 
@@ -128,6 +130,8 @@ public struct HybridMotionState : INetworkSerializable, IEquatable<HybridMotionS
         serializer.SerializeValue(ref Yaw);
         serializer.SerializeValue(ref Grounded);
         serializer.SerializeValue(ref ActionFlags);
+        serializer.SerializeValue(ref RollAnimation);
+        serializer.SerializeValue(ref RollStartTick);
     }
 
     public bool Equals(HybridMotionState other)
@@ -138,7 +142,9 @@ public struct HybridMotionState : INetworkSerializable, IEquatable<HybridMotionS
             && Velocity == other.Velocity
             && Mathf.Approximately(Yaw, other.Yaw)
             && Grounded == other.Grounded
-            && ActionFlags == other.ActionFlags;
+            && ActionFlags == other.ActionFlags
+            && RollAnimation == other.RollAnimation
+            && RollStartTick == other.RollStartTick;
     }
 
     public override bool Equals(object obj)
@@ -157,9 +163,22 @@ public struct HybridMotionState : INetworkSerializable, IEquatable<HybridMotionS
             hash = hash * 31 + Yaw.GetHashCode();
             hash = hash * 31 + Grounded.GetHashCode();
             hash = hash * 31 + ActionFlags.GetHashCode();
+            hash = hash * 31 + RollAnimation.GetHashCode();
+            hash = hash * 31 + (int)RollStartTick;
             return hash;
         }
     }
+}
+
+public enum PlayerRollAnimation : byte
+{
+    None,
+    RollFront,
+    RollBack,
+    GreatSwordRollFront,
+    GreatSwordRollBack,
+    GreatSwordRollLeft,
+    GreatSwordRollRight
 }
 
 public struct HybridMotionStep

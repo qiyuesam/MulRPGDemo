@@ -14,6 +14,8 @@ public class WeaponData : ItemData, IEquippable
     [Range(0f, 1f)] public float comboWindowEnd = 0.9f;
     public AttackStep[] steps;
     public AnimatorOverrideController animatorOverride;
+    public Animator characterModelPrefab;
+    public bool useGreatSwordRolls;
 
     public EquipSlotType EquipSlot => EquipSlotType.Weapon;
     public EquipAttributes Attributes => attributes;

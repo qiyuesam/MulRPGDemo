@@ -11,6 +11,7 @@ public class CombatSystem : NetworkBehaviour
     private Equipment equipment;
     private Animator animator;
     private PlayerMotor motor;
+    private EnemySpawner mine;
 
     public float AttackCooldown => attackCooldownTicks / (float)NetworkTickClock.TickRate;
     public bool IsOnCooldown => attackCooldownTicks > 0;
@@ -88,6 +89,7 @@ public class CombatSystem : NetworkBehaviour
         effectRunner = GetComponent<EffectRunner>();
         equipment = GetComponent<Equipment>();
         motor = GetComponent<PlayerMotor>();
+        mine = FindObjectOfType<EnemySpawner>();
         animator = GetComponentInChildren<Animator>();
         inputBufferTicks = Mathf.Max(1, Mathf.RoundToInt(inputBufferDuration * NetworkTickClock.TickRate));
         RefreshWeaponConfig();
@@ -209,7 +211,7 @@ public class CombatSystem : NetworkBehaviour
     private bool HandleAttackRequest(Vector3 direction, uint requestTick)
     {
         RefreshWeaponConfig();
-        if (stats == null || stats.IsDead)
+        if (stats == null || stats.IsDead || (motor != null && motor.IsRolling))
             return false;
         direction = SanitizeDirection(direction);
         if (TryStartAttack(direction, CurrentTick()))
@@ -227,7 +229,7 @@ public class CombatSystem : NetworkBehaviour
 
     private bool TryStartAttack(Vector3 direction, uint startTick)
     {
-        if (IsOnCooldown)
+        if (IsOnCooldown || (motor != null && motor.IsRolling))
             return false;
         int nextIndex = ComboIndex == 0 ? 1 : ComboIndex + 1;
         if (nextIndex > comboMax || (ComboIndex > 0 && !IsComboWindowOpen()))
@@ -447,102 +449,85 @@ public class CombatSystem : NetworkBehaviour
 
     private void PerformAttackDamage(Vector3 direction, AttackStep step)
     {
-        if (IsSpawned && !IsServer)
+        if ((IsSpawned && !IsServer) || stats == null || effectRunner == null)
             return;
         int mask = enemyLayer.value == 0 ? Physics.AllLayers : enemyLayer.value;
         float range = step.range > 0f ? step.range : attackRange;
-        Collider[] hits = Physics.OverlapSphere(transform.position, range, mask, QueryTriggerInteraction.Ignore);
-        if (hits.Length == 0)
-            return;
-        Transform target = GetClosestTarget(hits, direction);
+        Vector3 center = transform.position;
+        Collider[] hits = Physics.OverlapSphere(center, range, mask, QueryTriggerInteraction.Ignore);
+        IDamageTarget target = GetClosestTarget(hits, direction);
         if (target == null)
+        {
+            ShowAttackHitbox(center, direction, range, false, default, 0);
             return;
-        PlayerStats targetStats = target.GetComponentInParent<PlayerStats>();
-        EffectRunner targetEffects = target.GetComponentInParent<EffectRunner>();
-        if (!IsValidTarget(targetStats) || targetEffects == null)
-            return;
-        CombatResult result = ExecutePipeline(targetStats, targetEffects, step.damageMultiplier);
+        }
+
+        var hit = new CombatHit(gameObject, activeSequence, CurrentTick());
+        float damage = stats.Attack * Mathf.Max(0f, step.damageMultiplier);
+        Vector3 targetPosition = target.DamageOrigin.position;
+        CombatResult result = CombatDamage.Resolve(hit, target, damage, stats, effectRunner, stats);
+        ShowAttackHitbox(center, direction, range, true, targetPosition, result.healthLost);
         OnCombatResolved?.Invoke(result);
     }
 
-    private CombatResult ExecutePipeline(PlayerStats defenderStats, EffectRunner defenderEffects, float damageMultiplier)
+    private void ShowAttackHitbox(Vector3 center, Vector3 direction, float range,
+        bool hasTarget, Vector3 targetPosition, int healthLost)
     {
-        if (defenderStats == null || defenderEffects == null || stats == null || effectRunner == null)
-            return new CombatResult { dodged = true };
-        float rawDamage = stats.Attack * Mathf.Max(0f, damageMultiplier);
-        DefendResult defResult = defenderEffects.ProcessOnHit(rawDamage);
-        if (defResult.dodged)
-            return new CombatResult { dodged = true };
-        float finalDamage = CalculateDamage(rawDamage, defenderStats.Defense, stats.CritRate, stats.CritDamage);
-        AttackResult atkResult = effectRunner.ProcessOnAttack(finalDamage);
-        ApplyDamage(finalDamage, atkResult, defResult, defenderStats);
-        if (atkResult.hasDot)
-            defenderEffects.ApplyDamageOverTime(atkResult.dotDamage, atkResult.dotDuration);
-        return new CombatResult { finalDamage = finalDamage, extraDamage = atkResult.extraDamage, selfHeal = atkResult.selfHeal, reflectDamage = defResult.reflectDamage, targetDead = defenderStats.IsDead };
+        if (!AttackHitboxDebug.Enabled)
+            return;
+        if (IsSpawned)
+            ShowAttackHitboxClientRpc(center, direction, range, minimumFacingDot, hasTarget, targetPosition, healthLost);
+        else
+            AttackHitboxDebug.DrawPlayer(center, direction, range, minimumFacingDot, hasTarget, targetPosition, healthLost);
     }
 
-    private float CalculateDamage(float raw, int defense, float critRate, float critDamage)
+    [ClientRpc(Delivery = RpcDelivery.Unreliable)]
+    private void ShowAttackHitboxClientRpc(Vector3 center, Vector3 direction, float range, float facingDot,
+        bool hasTarget, Vector3 targetPosition, int healthLost)
     {
-        float reduction = defense / (defense + 100f);
-        float damage = raw * (1f - reduction);
-        if (UnityEngine.Random.value < critRate)
-            damage *= critDamage;
-        return Mathf.Max(1f, damage);
+        AttackHitboxDebug.DrawPlayer(center, direction, range, facingDot, hasTarget, targetPosition, healthLost);
     }
 
-    private void ApplyDamage(float damage, AttackResult atkResult, DefendResult defResult, PlayerStats defenderStats)
+    private IDamageTarget GetClosestTarget(Collider[] hits, Vector3 direction)
     {
-        bool targetWasAlive = !defenderStats.IsDead;
-        defenderStats.ChangeHp(-Mathf.Max(0, Mathf.RoundToInt(damage + atkResult.extraDamage)));
-        if (atkResult.selfHeal > 0f)
-            stats.ChangeHp((int)atkResult.selfHeal);
-        if (defResult.reflectDamage > 0f)
-            stats.ChangeHp(-(int)defResult.reflectDamage);
-        if (targetWasAlive && defenderStats.IsDead)
-        {
-            stats.ChangeHp((int)effectRunner.ProcessOnKill());
-            QuestTargetIdentity identity = defenderStats.GetComponent<QuestTargetIdentity>();
-            if (identity != null && !string.IsNullOrEmpty(identity.TargetKey))
-                QuestManager.Publish(QuestEvent.TargetKilled(gameObject, identity.TargetKey));
-        }
-    }
-
-    private Transform GetClosestTarget(Collider[] hits, Vector3 direction)
-    {
-        Transform best = null;
-        float minDist = float.MaxValue;
+        IDamageTarget best = null;
+        float bestDistance = float.MaxValue;
+        bool attackerInMine = mine != null && mine.IsPvEAt(transform.position);
         foreach (Collider hit in hits)
         {
-            PlayerStats candidate = hit.GetComponentInParent<PlayerStats>();
-            if (!IsValidTarget(candidate))
-                continue;
-            Vector3 toTarget = candidate.transform.position - transform.position;
-            toTarget.y = 0f;
-            if (toTarget.sqrMagnitude > 0.01f && Vector3.Dot(direction, toTarget.normalized) < minimumFacingDot)
-                continue;
-            float distance = toTarget.magnitude;
-            if (distance < minDist)
+            // Monsters and players can share the query mask. Their factions
+            // determine whether a particular collider is a legal target.
+            IDamageTarget candidate = hit.GetComponentInParent<EnemyCombatant>();
+            if (candidate == null && !attackerInMine)
             {
-                minDist = distance;
-                best = hit.transform;
+                PlayerStats player = hit.GetComponentInParent<PlayerStats>();
+                if (player != stats && player != null && (!IsSpawned || player.IsSpawned) &&
+                    (mine == null || !mine.IsPvEAt(player.transform.position)) &&
+                    ((IDamageTarget)player).DefenseEffects != null)
+                    candidate = player;
+            }
+            if (candidate == null || !candidate.CanTakeDamage)
+                continue;
+
+            Vector3 offset = candidate.DamageOrigin.position - transform.position;
+            offset.y = 0f;
+            if (offset.sqrMagnitude > 0.01f && Vector3.Dot(direction, offset.normalized) < minimumFacingDot)
+                continue;
+            if (offset.sqrMagnitude < bestDistance)
+            {
+                bestDistance = offset.sqrMagnitude;
+                best = candidate;
             }
         }
         return best;
     }
 
-    private bool IsValidTarget(PlayerStats candidate)
-    {
-        return candidate != null && candidate != stats && !candidate.IsDead && (!candidate.IsSpawned || NetworkObject == null || candidate.NetworkObject == null || candidate.NetworkObject != NetworkObject);
-    }
 
-    /// <summary>Camera-relative attack direction sampled by the owner.</summary>
+    /// <summary>Samples the owner's movement input, falling back to the character's facing.</summary>
     public Vector3 GetAttackDirection()
     {
-        if (Camera.main == null)
-            return transform.forward;
-        Vector3 forward = Camera.main.transform.forward;
-        forward.y = 0f;
-        return forward.sqrMagnitude > 0.001f ? forward.normalized : transform.forward;
+        Vector3 moveDirection = motor != null ? motor.ResolveWorldMoveDirection() : Vector3.zero;
+        return SanitizeDirection(moveDirection);
     }
 
     private Vector3 SanitizeDirection(Vector3 direction)
@@ -588,6 +573,7 @@ public struct CombatResult
 {
     public bool dodged;
     public float finalDamage;
+    public int healthLost;
     public float extraDamage;
     public float selfHeal;
     public float reflectDamage;

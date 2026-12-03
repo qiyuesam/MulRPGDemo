@@ -9,7 +9,6 @@ public class GameManager : MonoBehaviour
 
     [Header("网络连接")]
     [SerializeField] private string clientAddress = "127.0.0.1";
-    [SerializeField] private string serverListenAddress = "0.0.0.0";
     [SerializeField, Range(1, 65535)] private int networkPort = 7777;
     [SerializeField, Min(1)] private int maxPlayers = 8;
     [SerializeField] private string connectionKey = "MulRPGDemo-v1";
@@ -17,48 +16,36 @@ public class GameManager : MonoBehaviour
     private NetworkSessionController networkSession;
     private PlayerSpawner playerSpawner;
     private GameFlowController gameFlow;
+    private JavaRoomClient javaRoom;
 
-    public GameMode CurrentMode => gameFlow != null ? gameFlow.CurrentMode : GameMode.None;
-    public GameObject CurrentPlayer => playerSpawner?.CurrentPlayer;
+    public GameMode CurrentMode => javaRoom != null && javaRoom.IsJoined
+        ? GameMode.JavaRoom
+        : gameFlow != null ? gameFlow.CurrentMode : GameMode.None;
+    public GameObject CurrentPlayer => CurrentMode == GameMode.JavaRoom ? javaRoom.LocalAvatar : playerSpawner?.CurrentPlayer;
     internal static bool TraceAttackInputs { get; private set; }
 
     private void Start()
     {
         string[] args = Environment.GetCommandLineArgs();
         if (DedicatedServerOptions.ShouldStart(args))
-            StartDedicatedServer(args);
-        else
-            EnsureInitialized();
-    }
-
-    private void StartDedicatedServer(string[] args)
-    {
-        try
         {
-            DedicatedServerOptions options = DedicatedServerOptions.Parse(args, networkPort);
-            if (playerPrefab == null || playerPrefab.GetComponent<NetworkObject>() == null)
-                throw new InvalidOperationException("The player prefab needs a NetworkObject.");
-            if (options.TestWeaponId != 0 &&
-                (playerPrefab.GetComponent<Equipment>() == null ||
-                 !(playerPrefab.GetComponent<Inventory>()?.Database?.GetItem(options.TestWeaponId) is WeaponData)))
-                throw new ArgumentException($"Item {options.TestWeaponId} must be a registered weapon on the player prefab.");
-
-            serverListenAddress = options.ListenAddress;
-            networkPort = options.Port;
-            TraceAttackInputs = options.TraceAttacks;
-            Application.runInBackground = true;
-            Application.targetFrameRate = NetworkTickClock.TickRate;
-            if (!EnsureInitialized() || !gameFlow.StartDedicatedServer(options.TestWeaponId))
-                throw new InvalidOperationException($"Unable to listen on {serverListenAddress}:{networkPort}.");
-
-            Debug.Log($"[DedicatedServer] Listening on {serverListenAddress}:{networkPort} " +
-                $"tickRate={NetworkTickClock.TickRate} testWeaponId={options.TestWeaponId} traceAttacks={options.TraceAttacks}");
-        }
-        catch (Exception exception)
-        {
-            Debug.LogError($"[DedicatedServer] {exception.Message}");
+            Debug.LogError("[GameManager] 联机服务已迁移至 Java。请运行项目根目录的 Start-JavaServer.bat。");
             Application.Quit(2);
+            return;
         }
+
+        TraceAttackInputs = Array.IndexOf(args, "-trace-attacks") >= 0;
+        for (int i = 0; i + 1 < args.Length; i++)
+        {
+            if (args[i] == "-java-host")
+                SetClientAddress(args[++i]);
+            else if (args[i] == "-java-port" && int.TryParse(args[i + 1], out int port) && port > 0 && port <= 65535)
+            {
+                networkPort = port;
+                i++;
+            }
+        }
+        EnsureInitialized();
     }
 
     private void OnDestroy()
@@ -70,6 +57,8 @@ public class GameManager : MonoBehaviour
 
     public void OnStartSinglePlayerButton()
     {
+        if (javaRoom != null && javaRoom.IsJoiningOrJoined)
+            javaRoom.Leave();
         if (EnsureInitialized())
         {
             gameFlow.StartSinglePlayer();
@@ -80,26 +69,32 @@ public class GameManager : MonoBehaviour
 
     public void OnStartHostButton()
     {
-        if (EnsureInitialized())
-        {
-            gameFlow.StartHost();
-            if (gameFlow.CurrentMode != GameMode.None)
-                UIManager.Instance?.CloseNetworkPanel();
-        }
+        JoinJavaRoom("127.0.0.1");
     }
 
     public void OnStartClientButton()
     {
-        if (EnsureInitialized())
-        {
-            gameFlow.StartClient(clientAddress);
-            if (gameFlow.CurrentMode != GameMode.None)
-                UIManager.Instance?.CloseNetworkPanel();
-        }
+        JoinJavaRoom(clientAddress);
+    }
+
+    private void JoinJavaRoom(string address)
+    {
+        if (javaRoom == null)
+            javaRoom = gameObject.AddComponent<JavaRoomClient>();
+
+        GameObject preview = playerSpawner?.CurrentPlayer;
+        if (preview == null)
+            preview = FindObjectOfType<PlayerController>()?.gameObject;
+        javaRoom.Join(address, networkPort, playerPrefab, preview);
     }
 
     public void OnShutDownButton()
     {
+        if (javaRoom != null && javaRoom.IsJoiningOrJoined)
+        {
+            javaRoom.Leave();
+            return;
+        }
         if (EnsureInitialized())
         {
             gameFlow.ShutdownNetwork();
@@ -138,8 +133,6 @@ public class GameManager : MonoBehaviour
 
         networkSession = new NetworkSessionController(
             manager,
-            serverListenAddress,
-            networkPort,
             maxPlayers,
             connectionKey);
 
